@@ -1,0 +1,1072 @@
+name: Forge Android
+run-name: "Forge build (${{ inputs.build_id }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_id: { description: "Corenna project ID", required: true, type: string }
+      build_id:   { description: "Corenna build ID",   required: true, type: string }
+      config:     { description: "JSON-encoded build configuration", required: true, type: string }
+
+concurrency:
+  group: forge-${{ inputs.project_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    # Only ids and Corenna's own address here: the job's env is printed at the
+    # top of every step, and this repo's logs are public.
+    env:
+      LOVABLE_PROJECT_ID: ${{ inputs.project_id }}
+      LOVABLE_BUILD_ID:   ${{ inputs.build_id }}
+      REPORT_URL:         ${{ fromJSON(inputs.config).report_url }}
+      APP_DIR:            forge-app
+    steps:
+
+      - name: Keep the report token out of the logs
+        shell: bash
+        run: |
+          # The token that lets this run report to Corenna comes in the
+          # dispatch inputs. Set as a job env var, GitHub printed it at the top
+          # of every step, so anyone who could read a public repo's Actions
+          # logs could post this build's status and files. It is read from the
+          # event file instead, masked before anything can print it, and handed
+          # to the later steps, whose logs then show *** in its place.
+          event="$GITHUB_EVENT_PATH"
+          token="$(python3 -c 'import json, sys; print(json.loads(json.load(open(sys.argv[1]))["inputs"]["config"])["report_token"])' "$event" 2>/dev/null \
+            || jq -r '.inputs.config | fromjson | .report_token' "$event" 2>/dev/null || true)"
+          if ! printf '%s' "$token" | grep -qE '^[0-9a-f]{64}$'; then
+            echo "::error::The build configuration has no report token, so this run can't report to Corenna."
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          echo "REPORT_TOKEN=$token" >> "$GITHUB_ENV"
+      - name: Configure Lovable reporter
+        shell: bash
+        run: |
+          cat > /tmp/lov_report <<'BASH'
+          #!/usr/bin/env bash
+          set -u
+
+          post_payload() {
+            # Capture response so validation errors from report-build (e.g.
+            # rejected artifacts) surface in the runner log instead of being
+            # silently dropped.
+            local resp http
+            resp="$(curl -sS -o /tmp/lov_report_resp -w '%{http_code}' -X POST -H "Content-Type: application/json" --data "$1" "$REPORT_URL" 2>/dev/null || echo 000)"
+            http="$resp"
+            if [ "$http" != "200" ] && [ "$http" != "000" ]; then
+              echo "::warning::report-build returned HTTP $http" >&2
+              head -c 4000 /tmp/lov_report_resp >&2 || true
+              echo >&2
+            elif [ -s /tmp/lov_report_resp ] && grep -q '"artifact_errors"' /tmp/lov_report_resp 2>/dev/null; then
+              echo "::warning::report-build accepted request but rejected one or more artifacts:" >&2
+              head -c 4000 /tmp/lov_report_resp >&2 || true
+              echo >&2
+            fi
+          }
+
+          make_payload() {
+            python3 - "$@" <<'PYJSON'
+          import json, os, sys
+          mode = sys.argv[1] if len(sys.argv) > 1 else ""
+          payload = {
+              "build_id": os.environ.get("LOVABLE_BUILD_ID", ""),
+              "token": os.environ.get("REPORT_TOKEN", ""),
+          }
+          if mode == "status":
+              payload["status"] = sys.argv[2] if len(sys.argv) > 2 else "building"
+          elif mode == "log":
+              payload["log"] = sys.argv[2] if len(sys.argv) > 2 else ""
+              payload["level"] = sys.argv[3] if len(sys.argv) > 3 else "info"
+          elif mode == "fingerprint":
+              # Signing certificate fingerprints only. Never carries passwords
+              # or raw keytool output.
+              payload["keystore_sha1"] = sys.argv[2] if len(sys.argv) > 2 else ""
+              payload["keystore_sha256"] = sys.argv[3] if len(sys.argv) > 3 else ""
+          elif mode == "ios_fingerprint":
+              # Apple signing certificate fingerprints only. Never carries the
+              # .p12 password or raw openssl output.
+              payload["apple_cert_sha1"] = sys.argv[2] if len(sys.argv) > 2 else ""
+              payload["apple_cert_sha256"] = sys.argv[3] if len(sys.argv) > 3 else ""
+          elif mode == "final":
+              payload["status"] = sys.argv[2] if len(sys.argv) > 2 else "failed"
+              payload["error_message"] = sys.argv[3] if len(sys.argv) > 3 else ""
+              if len(sys.argv) > 4 and sys.argv[4]:
+                  payload["failed_step"] = sys.argv[4]
+              if len(sys.argv) > 5 and sys.argv[5]:
+                  payload["error_summary"] = sys.argv[5]
+              if len(sys.argv) > 6 and sys.argv[6]:
+                  payload["error_category"] = sys.argv[6]
+          elif mode == "fail":
+              # args: step, summary, tail_file, category
+              payload["failed_step"] = sys.argv[2] if len(sys.argv) > 2 else ""
+              payload["error_summary"] = sys.argv[3] if len(sys.argv) > 3 else ""
+              tail_file = sys.argv[4] if len(sys.argv) > 4 else ""
+              if len(sys.argv) > 5 and sys.argv[5]:
+                  payload["error_category"] = sys.argv[5]
+              if tail_file and os.path.exists(tail_file):
+                  try:
+                      with open(tail_file, "r", errors="replace") as fh:
+                          lines = [l.rstrip("\n") for l in fh.readlines()]
+                      payload["log_tail"] = lines[-80:]
+                  except Exception:
+                      pass
+              # The secret keys a build stopped for, each shortened and with
+              # its fingerprint, so the owner can choose to build with them.
+              keys_file = sys.argv[6] if len(sys.argv) > 6 else ""
+              if keys_file and os.path.exists(keys_file):
+                  try:
+                      with open(keys_file) as fh:
+                          payload["secret_keys"] = json.load(fh)[:20]
+                  except Exception:
+                      pass
+          elif mode == "artifacts":
+              # args: one or more glob-expanded file paths produced by the build.
+              # For each file: hash it, request a signed upload URL for the
+              # private 'artifacts' bucket, PUT the bytes directly to Storage,
+              # then include storage_path in the artifacts payload so the
+              # download UI can mint fresh expiring signed URLs.
+              import glob, hashlib, urllib.request, urllib.error
+              # Sandbox builds prove the build and signing work, and stop there:
+              # nothing is uploaded or recorded, so nothing becomes downloadable.
+              # The server refuses these files as well; this just keeps the
+              # runner from trying, and tells the person what happened.
+              sandbox = os.environ.get("SKIP_ARTIFACT_UPLOAD", "").strip().lower() == "true"
+              report_url = os.environ.get("REPORT_URL", "")
+              base = report_url.rsplit("/", 1)[0]  # strip trailing /report-build
+              upload_endpoint = base + "/artifact-upload-url"
+              build_id = os.environ.get("LOVABLE_BUILD_ID", "")
+              token = os.environ.get("REPORT_TOKEN", "")
+              seen = set()
+              seen_names = set()
+              artifacts = []
+              for pattern in ([] if sandbox else sys.argv[2:]):
+                  for path in sorted(glob.glob(pattern)):
+                      if not os.path.isfile(path) or path in seen:
+                          continue
+                      seen.add(path)
+                      name = os.path.basename(path)
+                      # Storage keeps one file per name, and Flutter leaves the
+                      # same app-release.apk in two folders. Reporting both made
+                      # report-build refuse the pair, so no file was recorded.
+                      if name in seen_names:
+                          continue
+                      seen_names.add(name)
+                      lower = name.lower()
+                      kind = ("apk" if lower.endswith(".apk")
+                              else "aab" if lower.endswith(".aab")
+                              else "ipa" if lower.endswith(".ipa")
+                              else "other")
+                      if kind == "other":
+                          continue
+                      try:
+                          size = os.path.getsize(path)
+                      except OSError:
+                          size = None
+                      sha = hashlib.sha256()
+                      try:
+                          with open(path, "rb") as fh:
+                              for chunk in iter(lambda: fh.read(1 << 20), b""):
+                                  sha.update(chunk)
+                          digest = sha.hexdigest()
+                      except OSError:
+                          digest = None
+                      storage_path = None
+                      try:
+                          req = urllib.request.Request(
+                              upload_endpoint,
+                              data=json.dumps({"build_id": build_id, "token": token, "filename": name}).encode(),
+                              headers={"Content-Type": "application/json"},
+                              method="POST",
+                          )
+                          with urllib.request.urlopen(req, timeout=30) as resp:
+                              signed = json.loads(resp.read())
+                          upload_url = signed.get("upload_url")
+                          storage_path = signed.get("path")
+                          if upload_url and storage_path:
+                              with open(path, "rb") as fh:
+                                  put = urllib.request.Request(
+                                      upload_url,
+                                      data=fh.read(),
+                                      headers={"Content-Type": "application/octet-stream", "x-upsert": "true"},
+                                      method="PUT",
+                                  )
+                                  urllib.request.urlopen(put, timeout=600).read()
+                      except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
+                          sys.stderr.write("artifact upload failed for {}: {}\n".format(name, exc))
+                          storage_path = None
+                      artifacts.append({
+                          "filename": name,
+                          "kind": kind,
+                          "size_bytes": size,
+                          "sha256": digest,
+                          "storage_path": storage_path,
+                      })
+              payload["artifacts"] = artifacts
+              if sandbox:
+                  payload["log"] = "Sandbox build: the signed file was produced and checked, and is not kept. Run a regular build to download it."
+                  payload["level"] = "success"
+          print(json.dumps(payload))
+          PYJSON
+          }
+
+
+          extract_summary() {
+            # Pick the most descriptive line from a log file: prefer first line
+            # containing error/failed/exception, else the last non-empty line.
+            local file="$1"
+            local s
+            # A Dart compile error names the file, line and problem. Flutter
+            # then prints "Target kernel_snapshot_program failed: Exception",
+            # which the generic pattern below picks instead and which says
+            # nothing about what to fix, so this is looked for first.
+            s="$(grep -E '\.dart:[0-9]+:[0-9]+: Error: ' "$file" 2>/dev/null | head -n 1 || true)"
+            # An asset pubspec.yaml lists that isn't in the repo: often .env,
+            # or a folder git didn't keep because it had no files yet. Flutter
+            # names it, then Gradle says only that the Flutter process
+            # "finished with non-zero exit value 1", which the Gradle block
+            # below would pick.
+            if [ -z "$s" ]; then
+              s="$(grep -E 'No file or variants found for asset|unable to find directory entry in pubspec\.yaml' "$file" 2>/dev/null | head -n 1 || true)"
+            fi
+            # A file the Xcode project lists and the repo doesn't have (a
+            # Firebase GoogleService-Info.plist, usually). Flutter starts each
+            # Xcode error with "Error (Xcode):" and ends with "Failed to build
+            # iOS app", which the generic pattern below would pick.
+            if [ -z "$s" ]; then
+              s="$(grep -E 'Build input file cannot be found|^Error \(Xcode\): ' "$file" 2>/dev/null | head -n 1 || true)"
+            fi
+            # Vite prints "x Build failed in 1.02s", then "error during build:"
+            # with the cause on the line after it.
+            if [ -z "$s" ]; then
+              s="$(awk 'f && /[^[:space:]]/ { print; exit } /error during build:/ { f = 1 }' "$file" 2>/dev/null || true)"
+            fi
+            # build_runner names the generator and file ("[SEVERE] freezed on
+            # lib/models/user.dart:"), gives the cause on the lines after it,
+            # and ends with "[SEVERE] Failed after 8.2s", which says nothing.
+            if [ -z "$s" ]; then
+              s="$(awk '
+                f && /[^[:space:]]/ { print out " " $0; done = 1; exit }
+                /^\[SEVERE\]/ && !/Failed after/ { out = $0; f = 1 }
+                END { if (f && !done) print out }
+              ' "$file" 2>/dev/null || true)"
+            fi
+            # Gradle says what stopped it under "* What went wrong:", a few
+            # lines after "FAILURE: Build failed with an exception.", which the
+            # generic pattern below picks instead and which names no cause.
+            # Up to six lines of it are joined into one, because the first is
+            # often only a heading ("Script compilation errors:", "Execution
+            # failed for task ..."), with the cause on the lines under it.
+            if [ -z "$s" ]; then
+              s="$(awk '
+                /^\* What went wrong:/ { f = 1; next }
+                f && /^\* [A-Z][a-z ]*:/ { exit }
+                f && /[^[:space:]]/ {
+                  line = $0
+                  sub(/^[[:space:]>^]+/, "", line)
+                  if (line != "") { out = out (out == "" ? "" : " ") line; n++ }
+                  if (n >= 6) exit
+                }
+                END { print out }
+              ' "$file" 2>/dev/null || true)"
+            fi
+            if [ -z "$s" ]; then
+              s="$(grep -iE '(^npm (ERR!|error)|ERESOLVE|EUSAGE|Could not find|Unable to resolve|Capacitor.*(error|failed)|failed to|exception|fatal|denied)' "$file" 2>/dev/null | head -n 1 || true)"
+            fi
+            # A Node tool's own error, such as expo prebuild's, is a line that
+            # starts with "Error:" (or "CommandError:"), after a status line
+            # like "✖ Prebuild failed" that the pattern below would pick.
+            # Capacitor's CLI starts its errors with "[error]".
+            if [ -z "$s" ]; then
+              s="$(grep -E '^([A-Za-z]*Error): |^\[error\] ' "$file" 2>/dev/null | head -n 1 || true)"
+            fi
+            if [ -z "$s" ]; then
+              s="$(grep -iE 'error|failed|exception|fatal|denied' "$file" 2>/dev/null | head -n 1 || true)"
+            fi
+            if [ -z "$s" ]; then
+              # Last non-empty line. Deliberately not `tac`: that is GNU
+              # coreutils and does not exist on the macOS runners used for iOS,
+              # so this fallback silently produced an empty summary there.
+              s="$(grep -E '\S' "$file" 2>/dev/null | tail -n 1 || true)"
+            fi
+            # Trim and cap length
+            printf '%s' "$s" | tr -d '\r' | cut -c1-400
+          }
+
+          classify_error() {
+            # Emit a single structured category the UI can render as a badge.
+            # Order matters: signing/github-app checked first so they aren't
+            # shadowed by generic gradle/xcode failures they trigger.
+            local step="$1"
+            local file="$2"
+            local haystack=""
+            [ -n "$step" ] && haystack="$step "
+            if [ -n "$file" ] && [ -f "$file" ]; then
+              haystack="$haystack$(tail -c 20000 "$file" 2>/dev/null || true)"
+            fi
+            local lc
+            lc="$(printf '%s' "$haystack" | tr '[:upper:]' '[:lower:]')"
+            case "$lc" in
+              *"github app"*|*"app not installed"*|*"installation not found"*|*"resource not accessible by integration"*|*"bad credentials"*|*"repository not accessible"*)
+                printf 'github_app_error'; return ;;
+            esac
+            case "$lc" in
+              *"command not found"*|*"is not recognized as"*|*"executable file not found"*|*"/usr/bin/env:"*)
+                printf 'missing_tool_error'; return ;;
+            esac
+            case "$lc" in
+              *"could not resolve entry module"*|*"no index.html"*|*"npm error code enoent"*|*"missing script: \"build\""*|*"no package.json"*|*"enoent: no such file or directory, open 'package.json'"*)
+                printf 'project_structure_error'; return ;;
+            esac
+            # A file the build needs that isn't in the repo: an asset
+            # pubspec.yaml lists, Firebase's config files, the Gradle wrapper.
+            # Gradle and Xcode report these as their own failures.
+            case "$lc" in
+              *"no file or variants found for asset"*|*"unable to find directory entry in pubspec.yaml"*|*"google-services.json is missing"*|*"cannot copy google-services.json"*|*"build input file cannot be found"*|*"gradlewrappermain"*)
+                printf 'project_structure_error'; return ;;
+            esac
+            # The app's own code doesn't compile ("lib/x.dart:11:20: Error:").
+            # Gradle wraps it in "Execution failed for task", so without this it
+            # lands in gradle_error. Before signing and timeout: the app's code
+            # quoted under the error can hold any word.
+            local dart_re='\.dart:[0-9]+:[0-9]+: error: '
+            if [[ "$lc" =~ $dart_re ]]; then
+              printf 'code_error'; return
+            fi
+            # build_runner couldn't generate the app's code (the step that runs
+            # it is named in the haystack): a generator rejected the code.
+            case "$lc" in
+              *"generate code with build_runner"*)
+                printf 'code_error'; return ;;
+            esac
+            case "$lc" in
+              *"keystore"*|*"jarsigner"*|*"apksigner"*|*"code sign"*|*"codesign"*|*"provisioning profile"*|*"no signing certificate"*|*"apple_cert"*|*"android_key"*|*"signingconfig"*)
+                printf 'signing_error'; return ;;
+            esac
+            # Transient infrastructure is checked BEFORE the tool-specific
+            # buckets. A Gradle or Xcode step that dies on a socket timeout is a
+            # timeout, not a build-config bug, and labelling it gradle_error
+            # sends the user to rewrite build.gradle instead of re-running.
+            # Order must match classifyBuildError() in _shared/projectDetection.ts.
+            case "$lc" in
+              *"etimedout"*|*"timed out"*|*"timeout"*|*"deadline exceeded"*)
+                printf 'timeout_error'; return ;;
+            esac
+            case "$lc" in
+              *"econnreset"*|*"econnrefused"*|*"getaddrinfo"*|*"network is unreachable"*|*"could not resolve host"*|*"tls handshake"*)
+                printf 'network_error'; return ;;
+            esac
+            case "$lc" in
+              *"gradle"*|*"aapt"*|*"execution failed for task"*|*":app:"*)
+                printf 'gradle_error'; return ;;
+            esac
+            case "$lc" in
+              *"xcodebuild"*|*"xcode "*|*"** archive failed"*|*"** export failed"*|*"exportarchive"*)
+                printf 'xcode_error'; return ;;
+            esac
+            case "$lc" in
+              *"cocoapods"*|*"pod install"*|*"pod repo"*|*"cdn: trunk"*)
+                printf 'cocoapods_error'; return ;;
+            esac
+            # NB: bare install commands ("npm ci", "npm install") are NOT
+            # needles — the runner echoes the command before running it, so
+            # matching them labelled every install failure an npm_error.
+            case "$lc" in
+              *"npm err"*|*"eresolve"*|*"eusage"*|*"peer dep"*|*"unable to resolve dependency"*|*"err_pnpm"*)
+                printf 'npm_error'; return ;;
+            esac
+            case "$lc" in
+              *"capacitor"*|*"cap sync"*|*"cap add"*)
+                printf 'capacitor_error'; return ;;
+            esac
+            case "$lc" in
+              *"error during build"*|*"build failed in"*|*"transform failed"*|*"rollup"*|*"vite build"*)
+                printf 'web_build_error'; return ;;
+            esac
+            printf 'unknown'
+          }
+
+
+          mode="${1:-}"; shift || true
+          if [ "$mode" = "status" ]; then
+            post_payload "$(make_payload status "${1:-building}")"
+          elif [ "$mode" = "log" ]; then
+            post_payload "$(make_payload log "${1:-}" "${2:-info}")"
+          elif [ "$mode" = "fingerprint" ]; then
+            # fingerprint <sha1> <sha256>
+            post_payload "$(make_payload fingerprint "${1:-}" "${2:-}")"
+          elif [ "$mode" = "ios_fingerprint" ]; then
+            # ios_fingerprint <sha1> <sha256>
+            post_payload "$(make_payload ios_fingerprint "${1:-}" "${2:-}")"
+          elif [ "$mode" = "final" ]; then
+            # final <status> <error_message> [failed_step] [error_summary] [error_category]
+            post_payload "$(make_payload final "${1:-failed}" "${2:-}" "${3:-}" "${4:-}" "${5:-}")"
+          elif [ "$mode" = "fail" ]; then
+            # fail <step> <summary> <tail_file> [category] [secret_keys_json]
+            # REPORT_FINAL (if: always()) reads these three files. Without them
+            # it overwrites this report with category=unknown and a generic
+            # "Workflow job failed" message, losing the real cause.
+            echo "${1:-}" > /tmp/lov_failed_step
+            printf '%s' "${2:-}" > /tmp/lov_error_summary
+            printf '%s' "${4:-}" > /tmp/lov_error_category
+            post_payload "$(make_payload fail "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}")"
+          elif [ "$mode" = "artifacts" ]; then
+            # artifacts <glob> [<glob>...] — hash each file & POST size + sha256
+            post_payload "$(make_payload artifacts "$@")"
+            # A build made without a plan keeps no copy of its file on the
+            # GitHub run (SKIP_GITHUB_ARTIFACT). That copy may only be skipped
+            # once Corenna has answered that it recorded a file: a failed
+            # upload, a refused file or no answer at all keeps it, so a
+            # finished build is never left with no file anywhere.
+            if [ "${SKIP_ARTIFACT_UPLOAD:-}" != "true" ] && ! grep -Eq '"artifacts_accepted":[[:space:]]*[1-9]' /tmp/lov_report_resp 2>/dev/null; then
+              echo "CORENNA_UPLOAD_FAILED=true" >> "$GITHUB_ENV"
+            fi
+          elif [ "$mode" = "run" ]; then
+            label="${1:-Step}"; shift || true
+            tmp="$(mktemp)"
+            "$0" log "$label"
+            set +e
+            # Use a pipeline, not `> >(tee "$tmp")`. With process substitution
+            # the shell continues as soon as the command exits, so
+            # extract_summary/classify_error below can read $tmp before tee has
+            # flushed it — producing blank summaries and 'unknown' categories
+            # for failures that actually had a clear cause in the log.
+            "$@" 2>&1 | tee "$tmp"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -ne 0 ]; then
+              summary="$(extract_summary "$tmp")"
+              [ -z "$summary" ] && summary="$label failed with exit code $status"
+              category="$(classify_error "$label" "$tmp")"
+              # Record the failing step so the final-status step can include it.
+              echo "$label" > /tmp/lov_failed_step
+              printf '%s' "$summary" > /tmp/lov_error_summary
+              printf '%s' "$category" > /tmp/lov_error_category
+              echo "::warning::Build step '$label' failed, category=$category"
+              tail -n 120 "$tmp" | while IFS= read -r line; do "$0" log "$line" error; done
+              "$0" log "Category: $category" error
+              "$0" fail "$label" "$summary" "$tmp" "$category"
+              "$0" log "$label failed with exit code $status" error
+              exit "$status"
+            fi
+            "$0" log "$label complete" success
+          fi
+          BASH
+          chmod +x /tmp/lov_report
+          echo "/tmp" >> "$GITHUB_PATH"
+      - name: Verify reporter prerequisites
+        shell: bash
+        run: |
+          # Every log line, status update and artifact upload goes through
+          # curl + python3. If either is missing the reporter fails silently and
+          # the build shows "no logs" in the UI for 45 minutes, so check here and
+          # say so out loud. Reported with a hand-built payload because
+          # lov_report itself needs python3.
+          missing=""
+          command -v curl >/dev/null 2>&1 || missing="curl"
+          command -v python3 >/dev/null 2>&1 || missing="${missing:+$missing and }python3"
+          if [ -n "$missing" ]; then
+            echo "::error::Build runner is missing $missing, which Corenna needs to stream build logs."
+            if command -v curl >/dev/null 2>&1; then
+              curl -sS -X POST -H "Content-Type: application/json" \
+                --data "{\"build_id\":\"$LOVABLE_BUILD_ID\",\"token\":\"$REPORT_TOKEN\",\"status\":\"failed\",\"error_message\":\"Build runner is missing $missing\",\"failed_step\":\"Verify reporter prerequisites\",\"error_category\":\"missing_tool_error\"}" \
+                "$REPORT_URL" >/dev/null 2>&1 || true
+            fi
+            exit 1
+          fi
+      - name: Report build started
+        shell: bash
+        run: lov_report status building
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - name: Check the build settings
+        shell: bash
+        run: |
+          mkdir -p /tmp/forge
+          cat > /tmp/forge/forge.mjs <<'JS'
+          // Corenna forge: makes the Android app for a web-address build.
+          import { execFileSync } from "node:child_process";
+          import { createRequire } from "node:module";
+          import fs from "node:fs";
+          import path from "node:path";
+
+          export const CAPACITOR_VERSION = "8.6.3";
+          export const ASSETS_VERSION = "3.0.5";
+          export const SITE_HOSTS = ["lovable.app","netlify.app","vercel.app","pages.dev"];
+          const CONFIG_PATH = "/tmp/forge/config.json";
+          const UA = "Mozilla/5.0 (Linux; Android 15; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36 CorennaForge/1.0";
+          const HOST = "([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)";
+          const URL_RE = new RegExp("^https:\\/\\/" + HOST + "(\\/[A-Za-z0-9._~\\/-]*)$");
+
+          /** The settings Corenna sent, checked again here: they end up in files and commands. */
+          export function checkSettings(c) {
+            const problems = [];
+            const siteUrl = String((c && c.site_url) || "");
+            const appUrl = String((c && c.app_url) || siteUrl);
+            const site = siteUrl.match(URL_RE);
+            if (!site || !SITE_HOSTS.some((h) => site[1].endsWith("." + h))) problems.push("site_url");
+            const app = appUrl.match(URL_RE);
+            if (!app) problems.push("app_url");
+            const appName = String((c && c.app_name) || "").trim();
+            if (!appName || appName.length > 50 || /[\u0000-\u001f\u007f]/.test(appName)) problems.push("app_name");
+            const appId = String((c && c.bundle_id) || "");
+            if (appId.length > 150 || !/^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(appId)) problems.push("bundle_id");
+            const version = String((c && c.app_version) || "1.0.0");
+            if (!/^\d{1,5}(\.\d{1,5}){0,3}$/.test(version)) problems.push("app_version");
+            const buildNumber = Number(c && c.build_number);
+            if (!Number.isInteger(buildNumber) || buildNumber < 1 || buildNumber > 2100000000) problems.push("build_number");
+            const buildType = c && (c.build_type === "apk" || c.build_type === "aab") ? c.build_type : "";
+            if (!buildType) problems.push("build_type");
+            if (problems.length) throw new Error("The build settings Corenna sent are not valid: " + problems.join(", "));
+            return { siteUrl, appUrl, siteHost: site[1], appHost: app[1], appName, appId, version, buildNumber, buildType };
+          }
+
+          /** Text for an Android string resource: XML-escaped, with Android's own escapes. */
+          export function androidString(value) {
+            let out = String(value).replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '\\"').replace(/\n/g, "\\n");
+            out = out.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+            if (/^[@?]/.test(out)) out = "\\" + out;
+            return out;
+          }
+
+          export function stringsXml(s) {
+            const name = androidString(s.appName);
+            return "<?xml version='1.0' encoding='utf-8'?>\n<resources>\n" +
+              "    <string name=\"app_name\">" + name + "</string>\n" +
+              "    <string name=\"title_activity_main\">" + name + "</string>\n" +
+              "    <string name=\"package_name\">" + s.appId + "</string>\n" +
+              "    <string name=\"custom_url_scheme\">" + s.appId + "</string>\n" +
+              "</resources>\n";
+          }
+
+          export function capacitorConfig(s) {
+            const server = { url: s.appUrl, errorPath: "offline.html" };
+            // A builder address that redirects to the owner's domain: links back to
+            // the builder address stay in the app too.
+            if (s.siteHost !== s.appHost) server.allowNavigation = [s.siteHost];
+            return {
+              appId: s.appId,
+              appName: s.appName,
+              webDir: "www",
+              server,
+              android: { allowMixedContent: false, webContentsDebuggingEnabled: false },
+            };
+          }
+
+          export function mainActivity(appId) {
+            return [
+              "package " + appId + ";",
+              "",
+              "import android.content.Intent;",
+              "import android.net.Uri;",
+              "import android.os.Bundle;",
+              "import android.webkit.WebView;",
+              "import androidx.activity.OnBackPressedCallback;",
+              "import com.getcapacitor.BridgeActivity;",
+              "",
+              "public class MainActivity extends BridgeActivity {",
+              "    @Override",
+              "    protected void onCreate(Bundle savedInstanceState) {",
+              "        super.onCreate(savedInstanceState);",
+              "        // Back goes back a page, like a browser's, and leaves the app from the first page.",
+              "        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {",
+              "            @Override",
+              "            public void handleOnBackPressed() {",
+              "                WebView webView = bridge == null ? null : bridge.getWebView();",
+              "                if (webView != null && webView.canGoBack()) {",
+              "                    webView.goBack();",
+              "                    return;",
+              "                }",
+              "                setEnabled(false);",
+              "                getOnBackPressedDispatcher().onBackPressed();",
+              "                setEnabled(true);",
+              "            }",
+              "        });",
+              "        // A download (a receipt, a PDF) opens in the phone's browser, which saves it.",
+              "        if (bridge != null && bridge.getWebView() != null) {",
+              "            bridge.getWebView().setDownloadListener((url, userAgent, disposition, mimeType, length) -> {",
+              "                if (url == null || !(url.startsWith(\"https://\") || url.startsWith(\"http://\"))) return;",
+              "                try {",
+              "                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));",
+              "                } catch (Exception ignored) {",
+              "                    // No app can open it: nothing to do.",
+              "                }",
+              "            });",
+              "        }",
+              "    }",
+              "}",
+              "",
+            ].join("\n");
+          }
+
+          function htmlText(value) {
+            return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+          }
+
+          /** Shown when a page of the site doesn't load: no connection, or an error page. */
+          export function errorPage(s) {
+            const target = JSON.stringify(s.appUrl).replace(/</g, "\\u003c");
+            return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+              "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+              "<title>" + htmlText(s.appName) + "</title>" +
+              "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;" +
+              "font-family:system-ui,sans-serif;background:#f6f7f9;color:#1f2933;text-align:center}" +
+              "main{padding:32px;max-width:320px}h1{font-size:20px;margin:0 0 8px}p{margin:0 0 24px;color:#52606d}" +
+              "button{font:inherit;font-weight:600;padding:12px 28px;border:0;border-radius:999px;background:#1f2933;color:#fff}" +
+              "@media (prefers-color-scheme: dark){body{background:#111418;color:#e4e7eb}p{color:#9aa5b1}button{background:#e4e7eb;color:#111418}}</style>" +
+              "</head><body><main><h1>This page didn't load</h1>" +
+              "<p>Check that your phone is online, then try again.</p>" +
+              "<button type=\"button\" onclick=\"location.replace(" + htmlText(target) + ")\">Try again</button>" +
+              "</main></body></html>\n";
+          }
+
+          /** Capacitor needs a web folder; with server.url this page is never shown. */
+          export function startPage(s) {
+            return "<!doctype html><html><head><meta charset=\"utf-8\"><title>" + htmlText(s.appName) + "</title></head><body></body></html>\n";
+          }
+
+          export function setVersion(gradle, version, buildNumber) {
+            const out = gradle
+              .replace(/versionCode(\s*=?\s*)\d+/, "versionCode$1" + buildNumber)
+              .replace(/versionName(\s*=?\s*)"[^"]*"/, "versionName$1\"" + version + "\"");
+            if (!new RegExp("versionCode\\s*=?\\s*" + buildNumber + "\\b").test(out)) {
+              throw new Error("Couldn't set the version code in android/app/build.gradle");
+            }
+            return out;
+          }
+
+          export const SIGNING_GRADLE = [
+            "",
+            "// Corenna forge: signed with the project's own key (keystore.properties is",
+            "// written by the signing step, from Corenna, while the build runs).",
+            "def forgeSigning = new Properties()",
+            "def forgeSigningFile = rootProject.file('keystore.properties')",
+            "if (forgeSigningFile.exists()) {",
+            "    forgeSigningFile.withInputStream { forgeSigning.load(it) }",
+            "}",
+            "android {",
+            "    signingConfigs {",
+            "        forgeRelease {",
+            "            storeFile file(forgeSigning['storeFile'] ?: 'release.keystore')",
+            "            storePassword forgeSigning['storePassword']",
+            "            keyAlias forgeSigning['keyAlias']",
+            "            keyPassword forgeSigning['keyPassword']",
+            "        }",
+            "    }",
+            "    buildTypes {",
+            "        release {",
+            "            signingConfig signingConfigs.forgeRelease",
+            "        }",
+            "    }",
+            "}",
+            "",
+          ].join("\n");
+
+          const PALETTE = ["#2563eb", "#7c3aed", "#db2777", "#dc2626", "#ea580c", "#16a34a", "#0d9488", "#0891b2", "#4f46e5", "#9333ea"];
+
+          /** A colour for an app with no icon of its own, the same every build. */
+          export function colorFor(name) {
+            let h = 0;
+            for (const ch of String(name)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+            return PALETTE[h % PALETTE.length];
+          }
+
+          /** A white first letter of the name, for an app whose site has no usable icon. */
+          export function letterSvg(name) {
+            const first = (Array.from(String(name).trim())[0] || "A").toUpperCase();
+            return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\" viewBox=\"0 0 1024 1024\">" +
+              "<text x=\"512\" y=\"713\" text-anchor=\"middle\" font-family=\"DejaVu Sans, Liberation Sans, Arial, sans-serif\" " +
+              "font-weight=\"700\" font-size=\"560\" fill=\"#ffffff\">" + htmlText(first) + "</text></svg>";
+          }
+
+          function attr(tag, name) {
+            const m = tag.match(new RegExp("\\b" + name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))", "i"));
+            return m ? (m[1] || m[2] || m[3] || "") : "";
+          }
+
+          function sizeOf(sizes) {
+            let best = 0;
+            for (const part of String(sizes || "").toLowerCase().split(/\s+/)) {
+              if (part === "any") best = Math.max(best, 1024);
+              const m = part.match(/^(\d+)x(\d+)$/);
+              if (m) best = Math.max(best, Math.min(Number(m[1]), Number(m[2])));
+            }
+            return best;
+          }
+
+          function httpsUrl(href, base) {
+            try {
+              const u = new URL(href, base);
+              if (u.protocol !== "https:" || u.port || /^[0-9.]+$/.test(u.hostname) || u.hostname.includes(":")) return null;
+              if (/\.ico$/i.test(u.pathname)) return null;
+              return u.toString();
+            } catch (e) {
+              return null;
+            }
+          }
+
+          /** The site's icons, best first: apple-touch-icon and manifest icons, biggest first. */
+          export function iconCandidates(html, pageUrl, manifest, manifestUrl) {
+            const found = [];
+            for (const tag of String(html || "").match(/<link\b[^>]*>/gi) || []) {
+              const rel = attr(tag, "rel").toLowerCase();
+              const url = httpsUrl(attr(tag, "href"), pageUrl);
+              if (!url) continue;
+              if (rel.includes("apple-touch-icon")) found.push({ url, size: sizeOf(attr(tag, "sizes")) || 180, rank: 1 });
+              else if (/(^|\s)icon(\s|$)/.test(rel)) found.push({ url, size: sizeOf(attr(tag, "sizes")) || (/\.svg(\?|$)/i.test(url) ? 1024 : 0), rank: 2 });
+            }
+            for (const icon of (manifest && Array.isArray(manifest.icons) ? manifest.icons : [])) {
+              const url = httpsUrl(icon && icon.src, manifestUrl || pageUrl);
+              if (!url) continue;
+              const maskableOnly = String(icon.purpose || "any").split(/\s+/).every((p) => p === "maskable");
+              found.push({ url, size: sizeOf(icon.sizes), rank: maskableOnly ? 3 : 0 });
+            }
+            const seen = new Set();
+            return found
+              .filter((c) => c.size === 0 || c.size >= 128)
+              .sort((a, b) => (b.size >= 192) - (a.size >= 192) || a.rank - b.rank || b.size - a.size)
+              .filter((c) => (seen.has(c.url) ? false : (seen.add(c.url), true)));
+          }
+
+          export function manifestUrlOf(html, pageUrl) {
+            for (const tag of String(html || "").match(/<link\b[^>]*>/gi) || []) {
+              if (/(^|\s)manifest(\s|$)/.test(attr(tag, "rel").toLowerCase())) return httpsUrl(attr(tag, "href"), pageUrl);
+            }
+            return null;
+          }
+
+          export function themeColorOf(html) {
+            for (const tag of String(html || "").match(/<meta\b[^>]*>/gi) || []) {
+              if (attr(tag, "name").toLowerCase() === "theme-color") {
+                const c = attr(tag, "content").trim();
+                if (/^#[0-9a-f]{6}$/i.test(c)) return c.toLowerCase();
+              }
+            }
+            return null;
+          }
+
+          async function fetchLimited(url, max) {
+            const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(15000), headers: { "User-Agent": UA } });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            if (Number(res.headers.get("content-length") || 0) > max) throw new Error("too big");
+            const buf = Buffer.from(await res.arrayBuffer());
+            if (buf.length > max) throw new Error("too big");
+            return buf;
+          }
+
+          function hex(r, g, b) {
+            return "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
+          }
+
+          /** The site's own icon as a 1024px logo, and the colour behind it, or null. */
+          async function siteIcon(appUrl, sharp) {
+            const html = (await fetchLimited(appUrl, 2 * 1024 * 1024)).toString("utf8");
+            const manifestUrl = manifestUrlOf(html, appUrl);
+            let manifest = null;
+            if (manifestUrl) {
+              try {
+                manifest = JSON.parse((await fetchLimited(manifestUrl, 512 * 1024)).toString("utf8"));
+              } catch (e) {
+                manifest = null;
+              }
+            }
+            const fallbackColor = (manifest && /^#[0-9a-f]{6}$/i.test(manifest.background_color || "") ? manifest.background_color : null) ||
+              themeColorOf(html) || "#ffffff";
+            const candidates = iconCandidates(html, appUrl, manifest, manifestUrl);
+            candidates.push({ url: new URL("/apple-touch-icon.png", appUrl).toString(), size: 180, rank: 4 });
+            for (const c of candidates.slice(0, 6)) {
+              try {
+                const buf = await fetchLimited(c.url, 5 * 1024 * 1024);
+                const meta = await sharp(buf, { density: 300 }).metadata();
+                if (meta.format !== "svg" && Math.min(meta.width || 0, meta.height || 0) < 128) continue;
+                const png = await sharp(buf, { density: 300 })
+                  .resize(1024, 1024, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } })
+                  .png()
+                  .toBuffer();
+                const corner = await sharp(png).extract({ left: 0, top: 0, width: 8, height: 8 }).raw().toBuffer({ resolveWithObject: true });
+                const d = corner.data;
+                const background = d[3] > 200 ? hex(d[0], d[1], d[2]) : fallbackColor;
+                console.log("Using the site's icon (" + (meta.width || "vector") + "px)");
+                return { png, background };
+              } catch (e) {
+                continue;
+              }
+            }
+            return null;
+          }
+
+          function run(cmd, args, cwd) {
+            execFileSync(cmd, args, { cwd, stdio: "inherit" });
+          }
+
+          function findFile(dir, name) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const p = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                const hit = findFile(p, name);
+                if (hit) return hit;
+              } else if (entry.name === name) {
+                return p;
+              }
+            }
+            return null;
+          }
+
+          async function makeIcon(dir, s) {
+            const sharp = createRequire(path.join(dir, "package.json"))("sharp");
+            let icon = null;
+            try {
+              icon = await siteIcon(s.appUrl, sharp);
+            } catch (e) {
+              icon = null;
+            }
+            if (!icon) {
+              console.log("The site has no icon Corenna can use, so the app gets one with its first letter");
+              icon = { png: await sharp(Buffer.from(letterSvg(s.appName))).png().toBuffer(), background: colorFor(s.appName) };
+            }
+            fs.mkdirSync(path.join(dir, "assets"), { recursive: true });
+            fs.writeFileSync(path.join(dir, "assets", "logo.png"), icon.png);
+            const c = icon.background;
+            run("npx", ["--no-install", "capacitor-assets", "generate", "--android", "--assetPath", "assets",
+              "--iconBackgroundColor", c, "--iconBackgroundColorDark", c, "--splashBackgroundColor", c, "--splashBackgroundColorDark", c], dir);
+          }
+
+          function settings() {
+            const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+            const s = checkSettings(JSON.parse(event.inputs.config));
+            // The forge's logs are public: the app's address, host, id and name show as ***.
+            for (const v of [s.siteUrl, s.appUrl, s.siteHost, s.appHost, s.appId]) console.log("::add-mask::" + v);
+            if (s.appName.length >= 4) console.log("::add-mask::" + s.appName);
+            fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true, mode: 0o700 });
+            fs.writeFileSync(CONFIG_PATH, JSON.stringify(s), { mode: 0o600 });
+            fs.appendFileSync(process.env.GITHUB_ENV, "APP_VERSION=" + s.version + "\nBUILD_NUMBER=" + s.buildNumber + "\nBUILD_TYPE=" + s.buildType + "\n");
+            console.log("Build settings checked: Android " + s.buildType + ", version " + s.version + " (" + s.buildNumber + ")");
+          }
+
+          async function prepare() {
+            const s = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+            const dir = path.resolve(process.env.APP_DIR || "forge-app");
+            fs.mkdirSync(path.join(dir, "www"), { recursive: true });
+            fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "forge-app", private: true, version: "1.0.0" }, null, 2) + "\n");
+            run("npm", ["install", "--no-audit", "--no-fund", "--loglevel=error",
+              "@capacitor/core@" + CAPACITOR_VERSION, "@capacitor/cli@" + CAPACITOR_VERSION,
+              "@capacitor/android@" + CAPACITOR_VERSION, "@capacitor/assets@" + ASSETS_VERSION], dir);
+            fs.writeFileSync(path.join(dir, "capacitor.config.json"), JSON.stringify(capacitorConfig(s), null, 2) + "\n");
+            fs.writeFileSync(path.join(dir, "www", "index.html"), startPage(s));
+            fs.writeFileSync(path.join(dir, "www", "offline.html"), errorPage(s));
+            run("npx", ["--no-install", "cap", "add", "android"], dir);
+            fs.writeFileSync(path.join(dir, "android/app/src/main/res/values/strings.xml"), stringsXml(s));
+            const activity = findFile(path.join(dir, "android/app/src/main/java"), "MainActivity.java");
+            if (!activity) throw new Error("Capacitor made no MainActivity.java");
+            fs.writeFileSync(activity, mainActivity(s.appId));
+            const gradleFile = path.join(dir, "android/app/build.gradle");
+            fs.writeFileSync(gradleFile, setVersion(fs.readFileSync(gradleFile, "utf8"), s.version, s.buildNumber) + SIGNING_GRADLE);
+            try {
+              await makeIcon(dir, s);
+            } catch (e) {
+              console.log("::warning::The app's icon could not be made (" + (e && e.message ? e.message : e) + "), so it keeps Capacitor's");
+            }
+            run("npx", ["--no-install", "cap", "sync", "android"], dir);
+            console.log("Android app ready");
+          }
+
+          const mode = process.env.FORGE_MODE || "";
+          if (mode === "settings") {
+            try {
+              settings();
+            } catch (e) {
+              console.error(e && e.message ? e.message : String(e));
+              process.exit(1);
+            }
+          } else if (mode === "prepare") {
+            prepare().catch((e) => {
+              console.error(e && e.message ? e.message : String(e));
+              process.exit(1);
+            });
+          }
+
+          JS
+          lov_report run "Check the build settings" env FORGE_MODE=settings node /tmp/forge/forge.mjs
+      - name: Create the Android app
+        shell: bash
+        run: lov_report run "Create the Android app" env FORGE_MODE=prepare node /tmp/forge/forge.mjs
+      - name: Configure Android signing
+        working-directory: forge-app/android
+        shell: bash
+        env:
+          FORGE_KEY: ${{ secrets.FORGE_KEY }}
+        run: |
+          if [ -z "${FORGE_KEY:-}" ]; then
+            lov_report fail "Configure Android signing" "The forge has no FORGE_KEY secret, so this build couldn't ask Corenna for its signing key. This is on Corenna's side: try the build again." "" "corenna_error"
+            exit 1
+          fi
+          cat > /tmp/forge/sign.py <<'PY'
+          import base64, hashlib, hmac, json, os, subprocess, sys, time, urllib.error, urllib.request
+
+          build_id = os.environ["LOVABLE_BUILD_ID"]
+          ts = int(time.time())
+          sig = hmac.new(os.environ["FORGE_KEY"].encode(), (build_id + "." + str(ts)).encode(), hashlib.sha256).hexdigest()
+          url = os.environ["REPORT_URL"].rsplit("/", 1)[0] + "/forge-signing"
+          body = json.dumps({"build_id": build_id, "token": os.environ["REPORT_TOKEN"], "ts": ts, "sig": sig}).encode()
+          req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.loads(resp.read())
+          except urllib.error.HTTPError as e:
+              try:
+                  detail = json.loads(e.read()).get("message", "")
+              except Exception:
+                  detail = ""
+              print("Corenna refused this build's signing key (HTTP %d): %s" % (e.code, detail), file=sys.stderr)
+              sys.exit(2 if e.code in (409, 412) else 3)
+          except Exception as e:
+              print("Couldn't reach Corenna for the signing key: %s" % e, file=sys.stderr)
+              sys.exit(3)
+
+          store_pw = data.get("store_password") or ""
+          key_pw = data.get("key_password") or ""
+          alias = data.get("key_alias") or ""
+          for value in (store_pw, key_pw, alias):
+              if value:
+                  print("::add-mask::" + value)
+          if not (store_pw and key_pw and alias and data.get("keystore_base64")):
+              print("Corenna's answer had no complete signing key", file=sys.stderr)
+              sys.exit(3)
+
+          with open("app/release.keystore", "wb") as fh:
+              fh.write(base64.b64decode(data["keystore_base64"]))
+          os.chmod("app/release.keystore", 0o600)
+
+          def prop(value):
+              return value.replace("\\", "\\\\").replace("\n", "\\n").replace("=", "\\=").replace(":", "\\:")
+
+          with open("keystore.properties", "w") as fh:
+              fh.write("storeFile=release.keystore\n")
+              fh.write("storePassword=" + prop(store_pw) + "\n")
+              fh.write("keyAlias=" + prop(alias) + "\n")
+              fh.write("keyPassword=" + prop(key_pw) + "\n")
+          os.chmod("keystore.properties", 0o600)
+
+          # The certificate's fingerprints only, for the project page; keytool's output is never printed.
+          out = subprocess.run(
+              ["keytool", "-list", "-v", "-keystore", "app/release.keystore", "-alias", alias, "-storepass", store_pw],
+              capture_output=True, text=True,
+          ).stdout
+          prints = {}
+          for line in out.splitlines():
+              line = line.strip()
+              for name in ("SHA1", "SHA256"):
+                  if line.startswith(name + ":"):
+                      prints.setdefault(name, line.split(":", 1)[1].strip().upper())
+          with open("/tmp/forge/fingerprints", "w") as fh:
+              fh.write(prints.get("SHA1", "") + " " + prints.get("SHA256", "") + "\n")
+          print("Signing key received")
+
+          PY
+          if python3 /tmp/forge/sign.py 2>/tmp/forge/sign.err; then
+            read -r sha1 sha256 < /tmp/forge/fingerprints || true
+            if [ -n "${sha1:-}" ] && [ -n "${sha256:-}" ]; then
+              lov_report fingerprint "$sha1" "$sha256"
+            fi
+            lov_report log "Android signing configured (target: $BUILD_TYPE)" success
+          else
+            code=$?
+            msg="$(tail -n 1 /tmp/forge/sign.err)"
+            # The default is set apart: bash reads an apostrophe inside "${msg:-...}" as a quote.
+            [ -n "$msg" ] || msg="Corenna couldn't hand this build its signing key"
+            category=signing_error
+            [ "$code" = "3" ] && category=corenna_error
+            lov_report fail "Configure Android signing" "$msg" "" "$category"
+            exit 1
+          fi
+      - name: Build the app
+        working-directory: forge-app/android
+        shell: bash
+        run: |
+          task=":app:assembleRelease"
+          [ "$BUILD_TYPE" = "aab" ] && task=":app:bundleRelease"
+          FORGE_GRADLE_TASK="$task" lov_report run "Gradle build" bash -c 'chmod +x ./gradlew && ./gradlew "$FORGE_GRADLE_TASK" --no-daemon'
+      - name: Report the Android target
+        if: success()
+        working-directory: ${{ env.APP_DIR }}
+        shell: bash
+        run: |
+          cat > /tmp/lov_report_target_sdk.sh <<'BASH'
+            manifest="$(find android/app/build/intermediates build/app/intermediates -path '*merged_manifest*' -name AndroidManifest.xml 2>/dev/null | head -n 1)"
+            target=""
+            if [ -n "$manifest" ]; then
+              target="$(grep -oE 'android:targetSdkVersion="[0-9]+"' "$manifest" | head -n 1 | grep -oE '[0-9]+' || true)"
+            fi
+            level=warn
+            if [ -z "$target" ]; then
+              msg="Couldn't read which Android version this build targets"
+              level=info
+            elif [ "$target" -ge 36 ]; then
+              msg="Targets Android API $target, which Google Play accepts"
+              level=success
+            elif [ "${BUILD_TYPE:-}" = "aab" ]; then
+              msg="Targets Android API $target. Google Play needs API 36 or higher for new apps and updates, so it will refuse this .aab. Move the app to Capacitor 8 (npx cap migrate), React Native 0.81 or Expo SDK 54, then build again."
+            else
+              msg="Targets Android API $target. It installs fine, but Google Play needs API 36 or higher for new apps and updates."
+            fi
+            # In the GitHub run's log as well as the build's page on Corenna.
+            if [ "$level" = warn ]; then echo "::warning::$msg"; else echo "$msg"; fi
+            lov_report log "$msg" "$level"
+          BASH
+          bash /tmp/lov_report_target_sdk.sh || true
+      - name: Send the app to Corenna
+        working-directory: forge-app
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(android/app/build/outputs/apk/*/*.apk android/app/build/outputs/bundle/*/*.aab)
+          if [ ${#files[@]} -eq 0 ]; then
+            lov_report fail "Send the app to Corenna" "Gradle finished but left no .apk or .aab" "" "gradle_error"
+            exit 1
+          fi
+          lov_report artifacts 'android/app/build/outputs/apk/*/*.apk' 'android/app/build/outputs/bundle/*/*.aab'
+          # No GitHub copy to fall back on (this repo is public), so a file
+          # Corenna didn't keep fails the build instead.
+          if ! grep -Eq '"artifacts_accepted":[[:space:]]*[1-9]' /tmp/lov_report_resp 2>/dev/null; then
+            lov_report fail "Send the app to Corenna" "The app was built, but Corenna didn't confirm it received the file. Build again." "" "network_error"
+            exit 1
+          fi
+          lov_report log "Android $BUILD_TYPE sent to Corenna (#$BUILD_NUMBER)" success
+      - name: Remove the signing key
+        if: always()
+        shell: bash
+        run: rm -f forge-app/android/app/release.keystore forge-app/android/keystore.properties /tmp/forge/sign.py /tmp/forge/fingerprints
+
+      - name: Report final status
+        if: always()
+        shell: bash
+        run: |
+          failed_step=""
+          error_summary=""
+          error_category=""
+          if [ -f /tmp/lov_failed_step ]; then failed_step="$(cat /tmp/lov_failed_step)"; fi
+          if [ -f /tmp/lov_error_summary ]; then error_summary="$(cat /tmp/lov_error_summary)"; fi
+          if [ -f /tmp/lov_error_category ]; then error_category="$(cat /tmp/lov_error_category)"; fi
+          if [ "${{ job.status }}" = "success" ]; then
+            lov_report final success "" "" "" ""
+          elif [ "${{ job.status }}" = "cancelled" ]; then
+            lov_report final cancelled "Workflow cancelled" "$failed_step" "$error_summary" "$error_category"
+          else
+            msg="Workflow job failed (see GitHub Actions logs)"
+            [ -n "$error_summary" ] && msg="$error_summary"
+            [ -z "$error_category" ] && error_category="unknown"
+            lov_report final failed "$msg" "$failed_step" "$error_summary" "$error_category"
+          fi
