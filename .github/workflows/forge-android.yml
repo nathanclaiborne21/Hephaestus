@@ -566,7 +566,8 @@ jobs:
             };
           }
 
-          export function mainActivity(appId) {
+          export function mainActivity(appId, appHosts) {
+            const hosts = (appHosts || []).map((h) => JSON.stringify(String(h))).join(", ");
             return [
               "package " + appId + ";",
               "",
@@ -578,6 +579,28 @@ jobs:
               "import com.getcapacitor.BridgeActivity;",
               "",
               "public class MainActivity extends BridgeActivity {",
+              "    // The app's own site. A link to it opened elsewhere on the phone comes here,",
+              "    // so sign-in with Google or Apple, which finishes in the browser, ends in the app.",
+              "    private static final String[] APP_HOSTS = { " + hosts + " };",
+              "",
+              "    @Override",
+              "    protected void onNewIntent(Intent intent) {",
+              "        super.onNewIntent(intent);",
+              "        openAppLink(intent);",
+              "    }",
+              "",
+              "    private void openAppLink(Intent intent) {",
+              "        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;",
+              "        Uri link = intent.getData();",
+              "        if (link == null || link.getHost() == null || !\"https\".equalsIgnoreCase(link.getScheme())) return;",
+              "        boolean ours = false;",
+              "        for (String host : APP_HOSTS) {",
+              "            if (host.equalsIgnoreCase(link.getHost())) ours = true;",
+              "        }",
+              "        if (!ours || bridge == null || bridge.getWebView() == null) return;",
+              "        bridge.getWebView().loadUrl(link.toString());",
+              "    }",
+              "",
               "    @Override",
               "    protected void onCreate(Bundle savedInstanceState) {",
               "        super.onCreate(savedInstanceState);",
@@ -646,6 +669,23 @@ jobs:
               throw new Error("Couldn't set the version code in android/app/build.gradle");
             }
             return out;
+          }
+
+          /**
+           * Claims https links to the app's own site for the app (an Android App Link).
+           * Android verifies the claim against https://<host>/.well-known/assetlinks.json;
+           * until the site has that file, links open in the browser as before.
+           */
+          export function addAppLink(manifest, host) {
+            const filter = "\n            <intent-filter android:autoVerify=\"true\">\n" +
+              "                <action android:name=\"android.intent.action.VIEW\" />\n" +
+              "                <category android:name=\"android.intent.category.DEFAULT\" />\n" +
+              "                <category android:name=\"android.intent.category.BROWSABLE\" />\n" +
+              "                <data android:scheme=\"https\" android:host=\"" + host + "\" />\n" +
+              "            </intent-filter>";
+            const launcher = /(<category\s+android:name="android\.intent\.category\.LAUNCHER"\s*\/>\s*<\/intent-filter>)/;
+            if (!launcher.test(manifest)) throw new Error("Couldn't find the app's launcher in AndroidManifest.xml");
+            return manifest.replace(launcher, "$1" + filter);
           }
 
           export const SIGNING_GRADLE = [
@@ -871,7 +911,9 @@ jobs:
             fs.writeFileSync(path.join(dir, "android/app/src/main/res/values/strings.xml"), stringsXml(s));
             const activity = findFile(path.join(dir, "android/app/src/main/java"), "MainActivity.java");
             if (!activity) throw new Error("Capacitor made no MainActivity.java");
-            fs.writeFileSync(activity, mainActivity(s.appId));
+            fs.writeFileSync(activity, mainActivity(s.appId, [s.appHost]));
+            const manifestFile = path.join(dir, "android/app/src/main/AndroidManifest.xml");
+            fs.writeFileSync(manifestFile, addAppLink(fs.readFileSync(manifestFile, "utf8"), s.appHost));
             const gradleFile = path.join(dir, "android/app/build.gradle");
             fs.writeFileSync(gradleFile, setVersion(fs.readFileSync(gradleFile, "utf8"), s.version, s.buildNumber) + SIGNING_GRADLE);
             try {
